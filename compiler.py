@@ -18,7 +18,7 @@ DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
 REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM", "CARD_TESTING",
            "DORMANT_REACTIVATION", "NONE"}
 
-LLM_CALL_TIMEOUT = float(os.getenv("LLM_CALL_TIMEOUT", "6.5"))
+LLM_CALL_TIMEOUT = float(os.getenv("LLM_CALL_TIMEOUT", "5.0"))
 
 CACHE: dict = {}        # text -> compiled rule (without id/priority)
 INFLIGHT: dict = {}     # text -> asyncio.Task
