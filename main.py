@@ -130,6 +130,9 @@ class Session:
                 return 422, {"error": "COMPILATION_FAILED"}
             rs = ev["rules"] if ev["type"] == "RULES_UPDATE" else ev["config"]["rules"]
             self.night.set_ruleset(compiled, rs["default"])
+            for r in compiled:  # visible in server logs (heroku logs --tail)
+                print(f"[rules] {ev['session_id']} {rs.get('version')} {r['id']}: "
+                      f"{json.dumps({k: r[k] for k in ('when', 'then', 'stop')}, ensure_ascii=False)}", flush=True)
         return 200, self.night.process(ev)
 
 
