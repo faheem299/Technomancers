@@ -1,42 +1,33 @@
-# Night Watch — RUET CSE Fest 2K27 preliminary
+# Night Watch — Real-Time Fraud Rule Engine (RUET CSE Fest 2K27)
 
-A real-time fraud rule engine for Byte City Bank. It has two endpoints, `GET /health` and `POST /decide`.
+Real-time HTTP rule engine implementing `GET /health` and `POST /decide` for **Mission 01: Night Watch** (Byte City AI Hackathon, RUET CSE Fest 2K27).
 
-## How it works
+## Tech Stack
+- **Language & Runtime:** Python 3.11 (`asyncio`)
+- **Web Framework:** FastAPI + Uvicorn (single-worker async event loop for race-free per-session state)
+- **HTTP Client:** `httpx` (async LLM rule compilation)
+- **Rule Compiler:** Hybrid exact-text cached LLM compiler (Gemini 2.5 Flash / Groq / OpenAI-compatible) with strict AST validation and deterministic fallback parser
 
-| File | What it does |
-|---|---|
-| `main.py` | HTTP layer. For each `session_id` it puts events back into seq order, handles duplicates (`409 PAYLOAD_MISMATCH` when the payload differs), and handles the gap timeout (`config.gap_timeout_ms`): when a seq is missing for that long, the missing slots are given up and late copies of them get `409 STALE_SEQ`. |
-| `validation.py` | All `400` errors, checked in this order: MALFORMED_JSON → MISSING_FIELD / INVALID_FIELD (envelope) → UNKNOWN_TYPE → timestamps → per-type fields. `main.py` then checks UNKNOWN_SESSION and UNKNOWN_ACCOUNT. |
-| `engine.py` | Bank state for one night: balances, holds, hold capacity per hour, freezes, fraud payees and history. It also holds the built-in facts, every keyword-table feature (stored as data in `FEATURES`), the strict operators, rule evaluation and the decision pipeline from Problem Statement §10.2. |
-| `compiler.py` | Turns English rule text into JSON rules through an OpenAI-compatible LLM. Each enabled rule is compiled on its own and in parallel. Results are cached by text, and compiling starts as soon as a ruleset arrives. Output is validated strictly and retried once. If the ruleset cannot be compiled within 7.2 s, the service answers `422 COMPILATION_FAILED`. |
+## Architecture
+- `app.py` — FastAPI server exposing `GET /health` and `POST /decide`.
+- `models.py` — Strict request validation (`MALFORMED_JSON`, `MISSING_FIELD`, `INVALID_FIELD`, `UNKNOWN_TYPE`, `UNKNOWN_SESSION`, `UNKNOWN_ACCOUNT`) and all contest enums.
+- `features.py` — All 8 built-in facts (`account.balance`, `txn.hour`, `txn.geo_is_home`, `txn.amount_pct_of_monthly_avg`, `counterparty.*`) and all 45 expanded historical features (`f.*`) with exact inclusive `[t - W, t]` windows and Dhaka timezone handling.
+- `rule_engine.py` — Strict JSON-typed AST evaluator (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `contains_any` with Unicode NFC lowercasing, `is_missing`), priority + code-point tie-breaking, `stop` flag handling, and multi-rule aggregation.
+- `compiler.py` — Compiles natural-English rules from `SESSION_START` and `RULES_UPDATE` into validated ASTs in a single batched LLM call with exact-text caching (`0 ms` on repeated rule text).
+- `session_manager.py` — Per-`session_id` isolation, out-of-order `seq` reassembly with `gap_timeout_ms` timers (`STALE_SEQ`), idempotency (`PAYLOAD_MISMATCH`), bank ledger (available balance, `HOLD` reservations, `ANALYST_VERDICT`, `INTERNAL` transfers, `FREEZE`, and Dhaka-hour `hold_capacity_per_hour`).
 
-Combining several matched rules is an assumption, because the spec doesn't say how. The most severe decision wins (DECLINE > HOLD > APPROVE), and reason codes are listed in evaluation order with duplicates and NONE removed. This logic is all in `engine.combine()`.
-
-## Run
-
-```
+## Local Setup & Testing
+```bash
 pip install -r requirements.txt
-export LLM_BASE_URL=https://api.openai.com/v1 LLM_API_KEY=... LLM_MODEL=gpt-4.1 LLM_JSON_MODE=1
-uvicorn main:app --port 8000 --workers 1
+export GEMINI_API_KEY="your-api-key"   # recommended for hidden nights
+python3 test_night_watch.py            # runs Night 0 + all 9 scoring dimension tests
+uvicorn app:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
-Optional: `RULE_CACHE_FILE=tests/night0_rules_cache.json` preloads compiled rules, which lets you test offline.
+## Deployment Notes
+- **Always run with `--workers 1`** so all concurrent requests for a `session_id` share the same in-memory `SessionState` with zero race conditions.
+- Supports one-click deployment on **Render** (`render.yaml`), **Railway**, **Fly.io**, or **Koyeb** (`Dockerfile`).
+- Set `GEMINI_API_KEY` (Google AI Studio, `gemini-2.5-flash` with `thinkingBudget: 0` for <1s compilation) in your hosting environment variables.
 
-## Tests
-
-```
-python tests/test_engine.py                                     # engine unit checks
-python tests/replay.py Night_Watch_Night_0.json http://127.0.0.1:8000
-python tests/edge.py http://127.0.0.1:8000                      # idempotency, validation, gaps, concurrency
-python tests/compile_check.py                                   # LLM translations vs expected JSON
-```
-
-## Deploy (Render, Docker runtime)
-
-Use the Dockerfile in this repo. It runs one uvicorn worker on `$PORT`. Set `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` and `LLM_JSON_MODE` as environment variables in Render. Never commit keys.
-
-## AI assistants used
-
-- Claude Code (Anthropic): used for design, implementation and tests.
-- At runtime, an LLM called through an OpenAI-compatible API translates rule text into JSON (set by `LLM_MODEL`).
+## AI Models & Coding Assistants Used
+- **Google Gemini** — Used for problem analysis, code architecture, implementation, test generation, and live natural-English rule compilation (`gemini-2.5-flash`) at runtime.
