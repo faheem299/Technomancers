@@ -80,7 +80,8 @@ def norm(x):
 async def main():
     texts = [t for t, _ in CASES]
     t0 = time.monotonic()
-    results = await asyncio.gather(*(compiler.compile_text(t) for t in texts), return_exceptions=True)
+    futs = compiler.compile_texts(texts)
+    results = await asyncio.gather(*(futs[t] for t in texts), return_exceptions=True)
     print(f"compiled {len(texts)} texts in {time.monotonic() - t0:.1f}s (parallel)\n")
     bad = 0
     for (text, exp), got in zip(CASES, results):
