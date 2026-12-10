@@ -93,6 +93,11 @@ def _sema():
     return _sem
 
 
+def _tpm_cap(name):
+    vendor = name.split(":", 1)[0]
+    return int(os.getenv("LLM_TPM_" + vendor.upper(), {"groq": "8000"}.get(vendor, str(LLM_TPM))))
+
+
 def _has_budget(name, est):
     from collections import deque
     q = _usage.setdefault(name, deque())
@@ -101,7 +106,8 @@ def _has_budget(name, est):
         q.popleft()
     if LLM_RPM and len(q) >= LLM_RPM:
         return False
-    if LLM_TPM and sum(t for _, t in q) + est > LLM_TPM:
+    cap = _tpm_cap(name)
+    if cap and sum(t for _, t in q) + est > cap:
         return False
     return True
 
@@ -395,6 +401,11 @@ async def _compile_text(text):
         STATS["parser"] += 1
         CACHE[text] = parsed
         return parsed
+    if parsed is None and not rule_parser.DEC_RE.search(rule_parser._norm_text(text).lower()):
+        # No "approve it / hold it / decline it" at all: not a rule (e.g. "explain thermodynamics").
+        # Never let an LLM invent a rule from it.
+        STATS["skipped"] += 1
+        raise BadOutput(f"not a rule: {perr}")
     if providers():
         try:
             rule = await _llm(text)

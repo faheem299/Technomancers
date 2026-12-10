@@ -1,7 +1,7 @@
 """LLM router: interleaving, 404 removal, 429 cooldown, RPM cap. Network mocked."""
 import asyncio, os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-os.environ.update(GROQ_API_KEY="g", GEMINI_API_KEY="m", GROQ_MODELS="a,b", GEMINI_MODELS="c", LLM_RPM="2")
+os.environ.update(GROQ_API_KEY="g", GEMINI_API_KEY="m", GROQ_MODELS="a,b", GEMINI_MODELS="c", LLM_RPM="2", LLM_TPM_GROQ="0")
 import importlib, compiler
 importlib.reload(compiler)
 import httpx

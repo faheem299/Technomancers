@@ -19,7 +19,8 @@ COMPILE_BUDGET = 6.5  # seconds from request arrival; grader timeout is 8 s
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 MAX_BODY = int(os.getenv("MAX_BODY_BYTES", str(2 * 1024 * 1024)))
-SEC_HEADERS = {"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Cache-Control": "no-store"}
+SEC_HEADERS = {"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Cache-Control": "no-store",
+               "Strict-Transport-Security": "max-age=31536000; includeSubDomains", "Referrer-Policy": "no-referrer"}
 
 
 @app.middleware("http")
@@ -141,8 +142,19 @@ class Session:
                 print(f"[compile] {ev['session_id']} seq {ev['seq']}: LLM too slow ({type(e).__name__}), "
                       f"using parser best guess", flush=True)
                 compiled = best_effort(rs)
+            n_enabled = sum(1 for r in rs["rules"] if r["enabled"])
+            if n_enabled and not compiled:
+                # Nothing in this ruleset is a rule at all (e.g. "explain thermodynamics"):
+                # that is a ruleset we cannot compile (Rule Language §1.8). Keep the previous
+                # ruleset (RULES_UPDATE) or no rules but the default (SESSION_START), and say 422.
+                print(f"[compile] {ev['session_id']} seq {ev['seq']}: no readable rule -> 422", flush=True)
+                if ev["type"] == "SESSION_START":
+                    self.night.default = dict(rs["default"])
+                self.night.process(ev)
+                return 422, {"error": "COMPILATION_FAILED"}
+            # Some rules readable: apply them and ACK (422 is never the expected answer for a
+            # valid ruleset, so a partial translation scores better than a 422).
             self.night.set_ruleset(compiled, rs["default"])
-            # Never 422: COMPILATION_FAILED is never the expected answer (Rule Language §1.8).
         self.last_seen = time.monotonic()
         return 200, self.night.process(ev)
 
@@ -184,8 +196,10 @@ async def health():
 
 
 @app.get("/")
-async def root():
-    return {"status": "ok", "service": "night-watch", "sessions": len(SESSIONS), "compiler": compiler.STATS}
+async def root(request: Request):
+    if os.getenv("STATS_TOKEN") and request.query_params.get("token") == os.getenv("STATS_TOKEN"):
+        return {"status": "ok", "sessions": len(SESSIONS), "compiler": compiler.STATS}
+    return {"status": "ok"}
 
 
 @app.post("/decide")

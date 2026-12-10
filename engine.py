@@ -281,12 +281,15 @@ def facts_read(cond, out):
 
 
 def combine(matched):
-    """How matched rules combine into one outcome.
-    ASSUMPTION (spec silent): most severe decision wins; reasons in evaluation
-    order, deduplicated, NONE dropped (["NONE"] if nothing left)."""
+    """How matched rules combine into one outcome (organizers' clarification):
+    the strictest decision wins (DECLINE > HOLD > APPROVE); reason_codes come only
+    from matched rules whose decision is that winning decision, in evaluation order,
+    deduplicated, NONE dropped (["NONE"] if nothing is left)."""
     decision = max((r["then"]["decision"] for r in matched), key=lambda d: SEVERITY[d])
     reasons = []
     for r in matched:
+        if r["then"]["decision"] != decision:
+            continue
         rc = r["then"]["reason"]
         if rc != "NONE" and rc not in reasons:
             reasons.append(rc)

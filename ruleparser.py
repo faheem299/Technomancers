@@ -70,6 +70,7 @@ KIND_WORDS = [
     (r"cash[\s-]?outs?", "MFS_CASHOUT"),
     (r"card\s+(?:payments?|transactions?|charges?|purchases?)", "CARD_TXN"),
     (r"bill\s+payments?", "BILL_PAY"),
+    (r"bills(?!\s+categor)", "BILL_PAY"),
     (r"transfers?", "TRANSFER"),
     (r"(?:failed\s+|successful\s+|unsuccessful\s+)?log[\s-]?ins?", "LOGIN"),
     (r"device\s+changes?", "DEVICE_CHANGE"),
@@ -195,10 +196,15 @@ def _preprocess(cond, ctx):
     t = re.sub(r"\bor\s+(?:less|fewer)\b", " orless ", t)
     t = re.sub(r"\bor\s+(?:greater|higher|above)\b", " ormore ", t)
     t = re.sub(r"\(?\s*both\s+ends\s+(?:of\s+the\s+window\s+)?(?:are\s+)?(?:included|inclusive|counted)\s*\)?", " ", t)
+    t = re.sub(r"\b(?:in\s+)?the\s+(\d+)\s+minutes?\s+up\s+to\s+and\s+including\s+(?:this|the\s+current)(?:\s+(?:one|event|payment|transfer|transaction))?\b",
+               r" in the \1 minutes before this one zzinc ", t)
+    t = re.sub(r"^\s*,\s*", " ", t)
+    t = re.sub(r",\s*((?:in|within|during|over)\s+the\s+(?:last\s+|past\s+)?\d+\s+minutes?\s+(?:before|leading\s+up\s+to|prior\s+to|preceding)\s+(?:this|the\s+current|it)(?:\s+(?:one|event|payment|transfer|transaction))?)\s*,", r" \1 ", t)
+    t = re.sub(r"^\s*((?:in|within|during|over)\s+the\s+(?:last\s+|past\s+)?\d+\s+minutes?\s+(?:before|leading\s+up\s+to|prior\s+to|preceding)\s+(?:this|the\s+current|it)(?:\s+(?:one|event|payment|transfer|transaction))?)\s*,", r" \1 ", t)
     t = re.sub(r"\b(?:is|are|was)\s+missing\s+or\s+null\b|\b(?:is|are|was)\s+null\s+or\s+missing\b", " is missing ", t)
     t = re.sub(r",?\s*\b(?:not\s+counting|excluding|apart\s+from|besides|other\s+than|without\s+counting)\s+(?:this|the\s+current)(?:\s+(?:one|event|payment|transfer|cash[\s-]?out|card\s+payment|bill\s+payment|transaction))?(?:\s+itself)?\b\s*,?", " zzexc ", t)
     t = re.sub(r"\b(?:this|the\s+current)\s+(?:one|event|payment|transfer|transaction)\s+(?:is\s+)?not\s+(?:included|counted)\b", " zzexc ", t)
-    t = re.sub(r",?\s*\b(?:including|counting|together\s+with|plus)\s+(?:this|the\s+current)(?:\s+(?:one|event|payment|transfer|cash[\s-]?out|card\s+payment|bill\s+payment|transaction))?(?:\s+itself)?\b\s*,?", " zzinc ", t)
+    t = re.sub(r",?\s*\b(?:including|counting|together\s+with|plus)\s+(?:this|the\s+current)(?:\s+(?:one|event|payment|transfer|cash[\s-]?out|card\s+payment|bill\s+payment|transaction))?(?:\s+itself)?(?:\s+(?:too|as\s+well|also))?\b\s*,?", " zzinc ", t)
     t = re.sub(r",?\s*\b(?:with\s+)?(?:this|the\s+current)\s+(?:one|event|payment|transfer|cash[\s-]?out|card\s+payment|bill\s+payment|transaction)(?:\s+itself)?\s+(?:included|also\s+counts?|counts?\s+too|counted|counts?\s+as\s+well|being\s+counted)\b\s*,?", " zzinc ", t)
     t = _protect_lists(t, ctx)
     t = _protect_kinds(t)
@@ -481,7 +487,7 @@ def _measure(s, unit):
         return "distinct"
     if re.search(r"\b(?:largest|biggest|highest|maximum|max|single\s+largest|largest\s+single)\b", s):
         return "max"
-    if re.search(r"\b(?:total|sum|combined|added\s+up|altogether|in\s+all|summed)\b", s):
+    if re.search(r"\b(?:total|totals|totalling|totaling|sum|combined|add(?:s|ed)?\s+up|altogether|in\s+all|summed|amount(?:s|ed)?\s+to)\b", s):
         return "sum"
     if re.search(r"\bminutes?\s+(?:since|ago|have\s+passed|has\s+passed|had\s+passed|passed|elapsed)\b|\bsince\b", s) \
             or (unit and re.search(r"minute", unit) and re.search(r"\bago\b", s + " " + unit)):
@@ -509,6 +515,8 @@ def _distinct_field(s):
 def _feature(s, kinds, lfilt, window, inc_flag, filt_extra, unit, ctx):
     """Return a feature keyword, 'undefined.*' if none fits, or None if this is not a feature."""
     measure = _measure(s, unit)
+    if measure == "count" and re.search(r"\b(?:taka|tk|bdt)\b", unit or ""):
+        measure = "sum"  # a Taka threshold is never a count
     if measure is None and window is not None:
         measure = "count" if not re.search(r"\bamount\b", s) else None
     if measure is None:
@@ -713,6 +721,13 @@ def _leaf(raw, ctx):
             op, value = "eq", b
     if op in ("gt", "gte", "lt", "lte") and not isinstance(value, int):
         ctx.guess = True
+    if fact in ("counterparty.is_new", "counterparty.confirmed_fraud", "txn.geo_is_home") and \
+            op in ("gt", "gte", "lt", "lte") and isinstance(value, int):
+        # "a transfer to a new payee of 50000 Taka or more": two conditions in one clause
+        ctx.guess = True
+        b = _implied_bool(fact, s)
+        return {"all": [{"fact": fact, "op": "eq", "value": True if b is None else b},
+                        {"fact": "event.amount", "op": op, "value": value}]}
     return {"fact": fact, "op": op, "value": value}
 
 
