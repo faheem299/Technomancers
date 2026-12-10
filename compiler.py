@@ -218,6 +218,7 @@ def check_rule(obj):
 
 
 _client = None
+_llm_sem = None  # max concurrent LLM calls; lazy-init avoids event-loop-at-import issues
 
 
 def client():
@@ -225,6 +226,13 @@ def client():
     if _client is None:
         _client = httpx.AsyncClient(timeout=LLM_CALL_TIMEOUT)
     return _client
+
+
+def llm_sem():
+    global _llm_sem
+    if _llm_sem is None:
+        _llm_sem = asyncio.Semaphore(2)
+    return _llm_sem
 
 
 def _messages(text):
@@ -248,6 +256,11 @@ def _extract_json(s):
 
 
 async def _llm_once(text, timeout):
+    async with llm_sem():  # cap concurrent LLM calls to 2; prevents rate-limit 429s on 4+ rule batches
+        return await _llm_call(text, timeout)
+
+
+async def _llm_call(text, timeout):
     base = os.environ["LLM_BASE_URL"].rstrip("/")
     payload = {"model": os.environ["LLM_MODEL"], "messages": _messages(text), "temperature": 0}
     if os.getenv("LLM_JSON_MODE") == "1":
