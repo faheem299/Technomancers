@@ -18,7 +18,7 @@ DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
 REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM", "CARD_TESTING",
            "DORMANT_REACTIVATION", "NONE"}
 
-LLM_CALL_TIMEOUT = float(os.getenv("LLM_CALL_TIMEOUT", "5.0"))
+LLM_CALL_TIMEOUT = float(os.getenv("LLM_CALL_TIMEOUT", "4.0"))
 
 CACHE: dict = {}        # text -> compiled rule (without id/priority)
 INFLIGHT: dict = {}     # text -> asyncio.Task
@@ -267,9 +267,15 @@ async def _compile_text(text):
         if left < 0.5:
             break
         try:
-            rule = await _llm_once(text, left)
+            # asyncio.wait_for gives a hard wall-clock cap independent of httpx
+            # phase-level timeouts (httpx timeout=N applies per connect/write/read
+            # phase separately, so a streaming response can exceed N seconds total).
+            rule = await asyncio.wait_for(_llm_once(text, left), timeout=left)
             CACHE[text] = rule
             return rule
+        except asyncio.TimeoutError as e:
+            last = e
+            print(f"[compiler] attempt {attempt + 1} hard-timeout after {left:.1f}s", flush=True)
         except Exception as e:  # noqa: BLE001
             last = e
             print(f"[compiler] attempt {attempt + 1} failed: {type(e).__name__}: {e}", flush=True)

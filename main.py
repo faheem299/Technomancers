@@ -14,7 +14,7 @@ import compiler
 from engine import Night
 from validation import parse_and_validate, MONEY_TYPES
 
-COMPILE_BUDGET = 6.5  # seconds from request arrival; grader timeout is 8 s → 1.5 s margin
+COMPILE_BUDGET = 5.5  # seconds from request arrival; grader timeout is 8 s → 2.5 s margin
 
 app = FastAPI()
 SESSIONS: dict = {}
