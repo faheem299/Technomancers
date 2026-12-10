@@ -243,9 +243,10 @@ def combine(matched):
     decision = max((r["then"]["decision"] for r in matched), key=lambda d: SEVERITY[d])
     reasons = []
     for r in matched:
-        rc = r["then"]["reason"]
-        if rc != "NONE" and rc not in reasons:
-            reasons.append(rc)
+        if r["then"]["decision"] == decision:
+            rc = r["then"]["reason"]
+            if rc != "NONE" and rc not in reasons:
+                reasons.append(rc)
     return decision, reasons or ["NONE"]
 
 

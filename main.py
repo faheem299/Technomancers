@@ -127,10 +127,23 @@ class Session:
             except Exception as e:  # timeout or bad LLM output
                 print(f"[compile] {ev['session_id']} seq {ev['seq']}: FAILED ({type(e).__name__}: {e})", flush=True)
                 self.night.process(ev)  # still part of history
+                # For SESSION_START: retry in background so later transactions still get rules.
+                # Rules are None until compile succeeds; default decision covers the gap.
+                if ev["type"] == "SESSION_START":
+                    rs = ev["config"]["rules"]
+                    spawn(self._bg_compile(rs))
                 return 422, {"error": "COMPILATION_FAILED"}
             rs = ev["rules"] if ev["type"] == "RULES_UPDATE" else ev["config"]["rules"]
             self.night.set_ruleset(compiled, rs["default"])
         return 200, self.night.process(ev)
+
+    async def _bg_compile(self, rs):
+        try:
+            compiled = await compiler.start_ruleset(rs)
+            self.night.set_ruleset(compiled, rs["default"])
+            print(f"[compile] bg retry succeeded, {len(compiled)} rules applied", flush=True)
+        except Exception as e:
+            print(f"[compile] bg retry failed: {e}", flush=True)
 
 
 @app.get("/health")
