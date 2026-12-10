@@ -16,6 +16,50 @@ SEVERITY = {"APPROVE": 0, "HOLD": 1, "DECLINE": 2}
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 
 
+# Fields each event type really has (Problem Statement §7.3-7.6). Anything else
+# ("fields not listed in this document may appear on any event. Ignore them")
+# is dropped before facts/features read the event. Envelope fields other than
+# type (seq, ts, session_id, received_at) are not keywords, so they read missing.
+CUSTOMER_KEYS = ("id", "segment", "age_band", "account_age_days", "last_active_days",
+                 "avg_monthly_out", "home_geo")
+BLOCK_KEYS = {
+    "customer": CUSTOMER_KEYS,
+    "counterparty": ("account_id", "bank", "name", "first_seen"),
+    "merchant": ("id", "category", "country"),
+    "beneficiary": ("account_id", "bank", "name"),
+}
+TYPE_FIELDS = {
+    "ANALYST_VERDICT": ("ref_seq", "verdict"),
+    "BENEFICIARY_ADD": ("customer", "beneficiary"),
+    "BILL_PAY": ("customer", "account_id", "amount", "biller_category"),
+    "CARD_TXN": ("customer", "account_id", "amount", "card_id", "merchant", "entry_mode"),
+    "DEVICE_CHANGE": ("customer", "old_device_id", "new_device_id"),
+    "LOGIN": ("customer", "device_id", "geo", "success"),
+    "MFS_CASHOUT": ("customer", "account_id", "amount", "agent_id", "geo", "memo"),
+    "PASSWORD_RESET": ("customer", "device_id", "method"),
+    "REMITTANCE_IN": ("customer", "account_id", "amount", "source_country"),
+    "RULES_UPDATE": (),
+    "SALARY_CREDIT": ("customer", "account_id", "amount", "source"),
+    "SESSION_END": (),
+    "SESSION_START": (),
+    "SIM_SWAP": ("customer",),
+    "TRANSFER": ("customer", "account_id", "amount", "rail", "device_id", "geo", "counterparty", "memo"),
+}
+
+
+def event_view(ev):
+    """The event as rules see it: only documented fields of its type."""
+    v = {"type": ev["type"]}
+    for f in TYPE_FIELDS.get(ev["type"], ()):
+        if f not in ev:
+            continue
+        val = ev[f]
+        if f in BLOCK_KEYS and isinstance(val, dict):
+            val = {k: val[k] for k in BLOCK_KEYS[f] if k in val}
+        v[f] = val
+    return v
+
+
 def ts_epoch(ts: str) -> int:
     return int(datetime.fromisoformat(ts).timestamp())
 
@@ -265,16 +309,20 @@ def _fmt(v):
 class Night:
     def __init__(self, config):
         self.config = config
-        self.balances = {a["account_id"]: a["balance"] for a in config["accounts"]}
+        self.balances = {}
+        for a in config["accounts"]:
+            self.balances[a["account_id"]] = a["balance"]
         self.hold_capacity = config["hold_capacity_per_hour"]
         self.frozen = set()
-        self.history = []          # (epoch, event)
-        self.by_seq = {}           # seq -> event (processed)
+        self.history = []          # (epoch, view) of every processed event, in seq order
+        self.by_seq = {}           # seq -> view (processed)
         self.decisions = {}        # seq -> final decision (money-out)
         self.holds = {}            # seq -> dict(account, amount, open, internal_to)
-        self.hold_used = {}        # "YYYY-MM-DDTHH" -> count
+        self.hold_used = {}        # "YYYY-MM-DDTHH" (Dhaka) -> final HOLDs that hour
         self.fraud_payees = set()
-        self.rules = []            # compiled, enabled, sorted
+        self.rules = []            # compiled, enabled, sorted by (priority, id)
+        # A failed SESSION_START leaves the night with no rules but still with the
+        # ruleset's default (Rule Language §1.8).
         self.default = dict(config["rules"]["default"])
 
     def set_ruleset(self, compiled_rules, default):
@@ -282,38 +330,44 @@ class Night:
         self.default = dict(default)
 
     # ---- facts ----
-    def builtin(self, name, ev, t):
-        typ = ev["type"]
+    def builtin(self, name, v, ts, t):
+        typ = v["type"]
         if typ not in MONEY_OUT:
             return MISSING
         if name == "account.balance":
-            return self.balances.get(ev["account_id"], MISSING)
+            return self.balances.get(v["account_id"], MISSING)
         if name == "txn.hour":
-            return int(ev["ts"][11:13])
+            return int(ts[11:13])  # ts is always +06:00, i.e. the Dhaka clock
         if name == "txn.geo_is_home":
-            geo = ev.get("geo")
+            geo = get_path(v, "geo")
             if not isinstance(geo, str):
                 return MISSING
-            return geo == get_path(ev, "customer.home_geo")
+            home = get_path(v, "customer.home_geo")
+            return isinstance(home, str) and geo == home
         if name == "txn.amount_pct_of_monthly_avg":
-            avg = get_path(ev, "customer.avg_monthly_out")
+            avg = get_path(v, "customer.avg_monthly_out")
             avg = avg if _int(avg) else 0
-            return ev["amount"] * 100 // max(1, avg)
+            return v["amount"] * 100 // max(1, avg)
         if typ != "TRANSFER":
             return MISSING
-        cp = ev.get("counterparty") or {}
+        cp = v.get("counterparty") or {}
         if name == "counterparty.is_new":
             return cp.get("first_seen") is None
         if name == "counterparty.first_seen_days":
             fs = cp.get("first_seen")
-            if fs is None:
+            if not isinstance(fs, str):
                 return MISSING
-            return (date.fromisoformat(ev["ts"][:10]) - date.fromisoformat(fs)).days
+            try:
+                return (date.fromisoformat(ts[:10]) - date.fromisoformat(fs)).days
+            except ValueError:
+                return MISSING
         if name == "counterparty.confirmed_fraud":
             return cp.get("account_id") in self.fraud_payees
         if name == "counterparty.mins_since_beneficiary_add":
-            cust = get_path(ev, "customer.id")
+            cust = get_path(v, "customer.id")
             target = cp.get("account_id")
+            if cust is MISSING or target is None:
+                return MISSING
             for et, e in reversed(self.history):
                 if (e.get("type") == "BENEFICIARY_ADD" and get_path(e, "customer.id") == cust
                         and get_path(e, "beneficiary.account_id") == target):
@@ -321,37 +375,42 @@ class Night:
             return MISSING
         return MISSING
 
-    def fact(self, name, ev, t, cache):
+    def fact(self, name, v, ts, t, cache):
         if name in cache:
             return cache[name]
         if not isinstance(name, str):
-            v = MISSING
+            val = MISSING
         elif name.startswith("event."):
-            v = get_path(ev, name[6:])
+            # Only keyword-table event fields exist; the view already dropped
+            # undocumented fields, and envelope fields other than type are not keywords.
+            path = name[6:]
+            head = path.split(".", 1)[0]
+            val = MISSING if head in ("seq", "ts", "received_at", "session_id") else get_path(v, path)
         elif name in BUILTINS:
-            v = self.builtin(name, ev, t)
+            val = self.builtin(name, v, ts, t)
         elif name in FEATURES:
-            v = compute_feature(FEATURES[name], self.history, ev, t)
+            val = compute_feature(FEATURES[name], self.history, v, t)
         else:
-            v = MISSING
-        cache[name] = v
-        return v
+            val = MISSING
+        cache[name] = val
+        return val
 
     # ---- pipeline ----
     def process(self, ev):
         """Process one valid event in seq order. Returns response body (dict)."""
         t = ts_epoch(ev["ts"])
+        v = event_view(ev)
         typ = ev["type"]
         if typ in MONEY_IN:
             body = self._money_in(ev)
         elif typ in MONEY_OUT:
-            body = self._money_out(ev, t)
+            body = self._money_out(ev, v, t)
         else:
             if typ == "ANALYST_VERDICT":
                 self._verdict(ev)
             body = dict(ACK)
-        self.history.append((t, ev))
-        self.by_seq[ev["seq"]] = ev
+        self.history.append((t, v))
+        self.by_seq[ev["seq"]] = v
         return body
 
     def _money_in(self, ev):
@@ -359,25 +418,26 @@ class Night:
         self.balances[acc] = self.balances.get(acc, 0) + ev["amount"]
         return {"decision": "APPROVE", "reason_codes": ["NONE"], "matched_rules": [], "actions": [],
                 "balance_after": self.balances[acc],
-                "explanation": f"APPROVE: {ev['type']} of {ev['amount']} credited to {acc}."}
+                "explanation": f"APPROVE: {ev['type']} of {ev['amount']} Taka credited to {acc}; "
+                               f"money coming in is always credited and no rules run."}
 
-    def _money_out(self, ev, t):
+    def _money_out(self, ev, v, t):
         acc, amount, seq = ev["account_id"], ev["amount"], ev["seq"]
         avail = self.balances.get(acc, 0)
         if acc in self.frozen:
             self.decisions[seq] = "DECLINE"
             return {"decision": "DECLINE", "reason_codes": ["ACCOUNT_FROZEN"], "matched_rules": [],
                     "actions": [], "balance_after": avail, "facts": {},
-                    "explanation": f"DECLINE: account {acc} is frozen."}
+                    "explanation": f"DECLINE: account {acc} is frozen, so the rules were not evaluated."}
         if avail < amount:
             self.decisions[seq] = "DECLINE"
             return {"decision": "DECLINE", "reason_codes": ["INSUFFICIENT_FUNDS"], "matched_rules": [],
                     "actions": [], "balance_after": avail, "facts": {},
-                    "explanation": f"DECLINE: available balance {avail} is lower than amount {amount}."}
+                    "explanation": f"DECLINE: available balance {avail} is lower than the amount {amount}."}
 
         # Step 4: rule engine. Facts are computed before any money effect.
         cache = {}
-        get = lambda name: self.fact(name, ev, t, cache)
+        get = lambda name: self.fact(name, v, ev["ts"], t, cache)
         matched = []
         for r in self.rules:
             if eval_cond(r["when"], get):
@@ -385,13 +445,13 @@ class Night:
                 if r["stop"]:
                     break
         names = []
-        for r in self.rules:
+        for r in self.rules:          # every enabled rule of the live ruleset, matched or not
             facts_read(r["when"], names)
         facts = {}
         for n in names:
             if is_reported_fact(n):
-                v = get(n)
-                facts[n] = None if v is MISSING else v
+                val = get(n)
+                facts[n] = None if val is MISSING else val
 
         if matched:
             decision, reasons = combine(matched)
@@ -399,14 +459,14 @@ class Night:
             decision, reasons = self.default["decision"], [self.default["reason"]]
         matched_ids = [r["id"] for r in matched]
         by = f"{decision} by {', '.join(matched_ids)} ({', '.join(reasons)})" if matched \
-            else f"{decision} by default ({reasons[0]}), no rule matched"
+            else f"{decision} by the ruleset default ({reasons[0]}), no rule matched"
 
-        # Step 5: hold capacity.
+        # Step 5: hold capacity (per Dhaka clock hour in which the event happened).
         if decision == "HOLD":
             hour = ev["ts"][:13]
             if self.hold_used.get(hour, 0) >= self.hold_capacity:
                 decision, reasons = "APPROVE", ["HOLD_CAPACITY_EXCEEDED"]
-                by += "; hold capacity for this hour used up, so APPROVE"
+                by += "; analyst hold capacity for this hour is used up, so APPROVE"
             else:
                 self.hold_used[hour] = self.hold_used.get(hour, 0) + 1
 
@@ -416,21 +476,23 @@ class Night:
                                          for r in matched):
             actions = [{"type": "FREEZE", "account_id": acc}]
             self.frozen.add(acc)
+            by += "; account frozen"
 
         # Step 7: money effect.
         internal_to = None
         if ev["type"] == "TRANSFER" and ev.get("rail") == "INTERNAL":
-            internal_to = get_path(ev, "counterparty.account_id")
+            cp = get_path(ev, "counterparty.account_id")
+            internal_to = None if cp is MISSING else cp
         if decision == "APPROVE":
             self.balances[acc] = avail - amount
-            if internal_to is not None and internal_to is not MISSING:
+            if internal_to is not None:
                 self.balances[internal_to] = self.balances.get(internal_to, 0) + amount
         elif decision == "HOLD":
             self.balances[acc] = avail - amount
             self.holds[seq] = {"account": acc, "amount": amount, "open": True, "internal_to": internal_to}
         self.decisions[seq] = decision
 
-        fact_txt = ", ".join(f"{k}={_fmt(v)}" for k, v in facts.items())
+        fact_txt = ", ".join(f"{k}={_fmt(val)}" for k, val in facts.items())
         return {"decision": decision, "reason_codes": reasons, "matched_rules": matched_ids,
                 "actions": actions, "balance_after": self.balances[acc], "facts": facts,
                 "explanation": f"{by}; facts: {fact_txt or 'none'}."}
@@ -441,8 +503,8 @@ class Night:
         if hold and hold["open"]:
             hold["open"] = False
             if verdict == "FRAUD":
-                self.balances[hold["account"]] += hold["amount"]
-            elif hold["internal_to"] not in (None, MISSING):
+                self.balances[hold["account"]] += hold["amount"]          # released
+            elif hold["internal_to"] is not None:                          # LEGIT: captured
                 self.balances[hold["internal_to"]] = self.balances.get(hold["internal_to"], 0) + hold["amount"]
         ref_ev = self.by_seq.get(ref)
         if verdict == "FRAUD" and ref_ev is not None and ref_ev.get("type") == "TRANSFER":

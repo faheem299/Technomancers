@@ -2,4 +2,5 @@
 .git
 __pycache__
 tests
+.env.example
 *.pdf

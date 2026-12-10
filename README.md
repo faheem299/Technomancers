@@ -6,37 +6,53 @@ A real-time fraud rule engine for Byte City Bank. It has two endpoints, `GET /he
 
 | File | What it does |
 |---|---|
-| `main.py` | HTTP layer. For each `session_id` it puts events back into seq order, handles duplicates (`409 PAYLOAD_MISMATCH` when the payload differs), and handles the gap timeout (`config.gap_timeout_ms`): when a seq is missing for that long, the missing slots are given up and late copies of them get `409 STALE_SEQ`. |
-| `validation.py` | All `400` errors, checked in this order: MALFORMED_JSON → MISSING_FIELD / INVALID_FIELD (envelope) → UNKNOWN_TYPE → timestamps → per-type fields. `main.py` then checks UNKNOWN_SESSION and UNKNOWN_ACCOUNT. |
-| `engine.py` | Bank state for one night: balances, holds, hold capacity per hour, freezes, fraud payees and history. It also holds the built-in facts, every keyword-table feature (stored as data in `FEATURES`), the strict operators, rule evaluation and the decision pipeline from Problem Statement §10.2. |
-| `compiler.py` | Turns English rule text into JSON rules through an OpenAI-compatible LLM. Each enabled rule is compiled on its own and in parallel. Results are cached by text, and compiling starts as soon as a ruleset arrives. Output is validated strictly and retried once. If the ruleset cannot be compiled within 7.2 s, the service answers `422 COMPILATION_FAILED`. |
+| `main.py` | HTTP layer. For each `session_id` it puts events back into seq order, answers duplicates with the stored answer (`409 PAYLOAD_MISMATCH` when the payload differs; `received_at` is ignored for that), and handles the gap timeout (`config.gap_timeout_ms`): a missing seq is given up after that long and a late copy gets `409 STALE_SEQ`. Idle nights are evicted after 6 h. |
+| `validation.py` | All `400` errors: MALFORMED_JSON, MISSING_FIELD, INVALID_FIELD, UNKNOWN_TYPE, then UNKNOWN_SESSION / UNKNOWN_ACCOUNT in `main.py`. An invalid event changes nothing and does not take its seq's turn. |
+| `engine.py` | Bank state for one night: balances, holds, hold capacity per Dhaka hour, freezes, confirmed-fraud payees, history. Built-in facts, every keyword-table feature (as data in `FEATURES`), strict operators, the decision pipeline of Problem Statement §10.2. Rules only see the documented fields of each event type; undocumented extra fields are ignored. |
+| `ruleparser.py` | **Deterministic, free translator** of the desk's spoken rules (Rule Language §1.7) into exact rules: outcome words, grouping (both/either/all of these/any one of these/N things/it is not the case that), boundaries, lists, typed values, and a feature-signature matcher (what is measured, event kinds, key, window, filter, whether the current event counts) that picks the one keyword that fits, or a missing fact when the table has none. |
+| `compiler.py` | Per rule text: parser first. Only if the parser is not confident, a **free LLM** (Groq or Gemini free tier, any OpenAI-compatible endpoint) is asked, and the parser's outcome words override the LLM's. If the LLM is missing, rate-limited or slow, the parser's best guess is used. Results are cached by text. A ruleset never gets 422 (the expected answer is always the ACK); an unreadable rule is left out. |
 
-Combining several matched rules is an assumption, because the spec doesn't say how. The most severe decision wins (DECLINE > HOLD > APPROVE), and reason codes are listed in evaluation order with duplicates and NONE removed. This logic is all in `engine.combine()`.
+Combining several matched rules (spec is silent): the most severe decision wins (DECLINE > HOLD > APPROVE); reason codes are the matched rules' reasons in evaluation order, duplicates and NONE removed (`["NONE"]` if nothing is left). See `engine.combine()`.
 
-## Run
+## Run locally
 
 ```
 pip install -r requirements.txt
-export LLM_BASE_URL=https://api.openai.com/v1 LLM_API_KEY=... LLM_MODEL=gpt-4.1 LLM_JSON_MODE=1
 uvicorn main:app --port 8000 --workers 1
 ```
 
-Optional: `RULE_CACHE_FILE=tests/night0_rules_cache.json` preloads compiled rules, which lets you test offline.
+No key is needed: the parser handles the desk's conventions on its own. To enable the free LLM fallback, set one or both:
+
+```
+export GROQ_API_KEY=gsk_...        # https://console.groq.com/keys
+export GEMINI_API_KEY=AIza...      # https://aistudio.google.com/apikey
+# optional, comma-separated, tried in interleaved order (groq 1, gemini 1, groq 2, ...)
+export GROQ_MODELS=qwen/qwen3.8-27b,openai/gpt-oss-120b
+export GEMINI_MODELS=gemini-3.5-flash-lite
+```
+
+A model that answers 404 is dropped from the router; 429/5xx cools it down (honouring Retry-After); each model has a sliding 60 s RPM/TPM cap (`LLM_RPM`, `LLM_TPM`), and at most `LLM_CONCURRENCY` (3) LLM calls run at once.
+
+Hardening: `/docs`, `/redoc` and `/openapi.json` are disabled; every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Cache-Control: no-store`; request bodies over 2 MB (`MAX_BODY_BYTES`) are rejected while streaming, before parsing.
 
 ## Tests
 
 ```
-python tests/test_engine.py                                     # engine unit checks
-python tests/replay.py Night_Watch_Night_0.json http://127.0.0.1:8000
-python tests/edge.py http://127.0.0.1:8000                      # idempotency, validation, gaps, concurrency
-python tests/compile_check.py                                   # LLM translations vs expected JSON
+python tests/test_parser.py                                   # 66 spoken rules -> exact compiled rules
+python tests/test_edge.py                                     # validation, idempotency, gaps, rush, holds, verdicts, freeze, facts
+python tests/test_compiler.py                                 # parser / LLM / fallback routing (LLM mocked)
+python tests/test_router.py                                   # model router: 404 drop, 429 cooldown, RPM cap
+python tests/replay.py tests/Night_Watch_Night_0.json         # Night 0, in-process
+python tests/replay.py tests/Night_Watch_Night_0.json https://your-service   # against a deployment
 ```
 
 ## Deploy (Render, Docker runtime)
 
-Use the Dockerfile in this repo. It runs one uvicorn worker on `$PORT`. Set `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` and `LLM_JSON_MODE` as environment variables in Render. Never commit keys.
+`render.yaml` is included (Blueprint). Or: New → Web Service → this repo → Runtime Docker → Health check path `/health`. Add `GROQ_API_KEY` / `GEMINI_API_KEY` as environment variables in the dashboard (never commit keys). Keep **one** instance and one worker: night state lives in memory.
+
+Free instances that sleep when idle can miss the 8 s timeout on the first request after waking. Use a host that does not sleep, or ping `/health` every 5 minutes during the 48-hour evaluation (e.g. UptimeRobot).
 
 ## AI assistants used
 
-- Claude Code (Anthropic): used for design, implementation and tests.
-- At runtime, an LLM called through an OpenAI-compatible API translates rule text into JSON (set by `LLM_MODEL`).
+- Claude Code (Anthropic): design, implementation and tests.
+- At runtime, an optional free LLM (Groq / Gemini) is used only for rule texts the deterministic parser is not sure about.

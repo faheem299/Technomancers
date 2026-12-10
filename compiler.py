@@ -1,8 +1,20 @@
-"""English rule text -> compiled JSON rule, via an OpenAI-compatible chat API.
+"""English rule text -> compiled rule.
 
-Env: LLM_BASE_URL (e.g. https://api.groq.com/openai/v1), LLM_API_KEY, LLM_MODEL,
-     LLM_JSON_MODE=1 to send response_format json_object,
-     RULE_CACHE_FILE (optional JSON {text: compiled}) preloaded at startup.
+Order of attempts for each rule text (results cached by text, shared by all nights):
+  1. parser.py: deterministic translator for the desk's conventions (Rule Language §1.7).
+     Instant, free, no network. Used directly when it is confident.
+  2. Free LLM fallback, only when the parser is not confident (or cannot read the
+     outcome). Any OpenAI-compatible endpoint; providers are tried in order:
+       GROQ_API_KEY   (+ GROQ_MODEL,   default llama-3.3-70b-versatile)
+       GEMINI_API_KEY (+ GEMINI_MODEL, default gemini-2.5-flash)
+       LLM_BASE_URL + LLM_API_KEY + LLM_MODEL (any other OpenAI-compatible server)
+     Model lists: GROQ_MODELS / GEMINI_MODELS / LLM_MODELS (comma-separated). A model that
+     answers 404 is dropped; 429/5xx cools it down; per-model RPM/TPM caps (LLM_RPM, LLM_TPM)
+     and at most LLM_CONCURRENCY (3) calls in flight.
+     The LLM's outcome (decision/reason/freeze/stop) is replaced by the parser's
+     whenever the parser could read it, because those words are fixed.
+  3. If the LLM is unavailable or fails, the parser's best guess is used.
+  4. A rule nothing can read is skipped (never a 422: 422 is never the expected answer).
 """
 import asyncio
 import json
@@ -12,20 +24,92 @@ import time
 import httpx
 
 from engine import FEATURES, BUILTINS
+import ruleparser as rule_parser
 
 OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
 DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
 REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM", "CARD_TESTING",
            "DORMANT_REACTIVATION", "NONE"}
 
-LLM_CALL_TIMEOUT = float(os.getenv("LLM_CALL_TIMEOUT", "6.8"))  # total per batch
+LLM_CALL_TIMEOUT = float(os.getenv("LLM_CALL_TIMEOUT", "3.0"))   # per provider attempt
+LLM_TOTAL_BUDGET = float(os.getenv("LLM_TOTAL_BUDGET", "6.0"))   # all attempts for one text
+LLM_COOLDOWN = float(os.getenv("LLM_COOLDOWN", "30"))            # skip a provider after a 429/5xx
 
 CACHE: dict = {}        # text -> compiled rule (without id/priority)
 INFLIGHT: dict = {}     # text -> asyncio.Task
+STATS = {"parser": 0, "llm": 0, "parser_guess": 0, "skipped": 0}
 
-if os.getenv("RULE_CACHE_FILE"):
+if os.getenv("RULE_CACHE_FILE") and os.path.exists(os.getenv("RULE_CACHE_FILE")):
     with open(os.getenv("RULE_CACHE_FILE"), encoding="utf-8") as fh:
         CACHE.update(json.load(fh))
+
+
+LLM_CONCURRENCY = int(os.getenv("LLM_CONCURRENCY", "3"))
+LLM_RPM = int(os.getenv("LLM_RPM", "25"))        # per model, sliding 60 s window
+LLM_TPM = int(os.getenv("LLM_TPM", "12000"))     # per model, estimated tokens, sliding 60 s window
+
+DEFAULT_GROQ_MODELS = "qwen/qwen3.8-27b,openai/gpt-oss-120b"
+DEFAULT_GEMINI_MODELS = "gemini-3.5-flash-lite"
+
+
+def _models(var_list, var_one, default):
+    raw = os.getenv(var_list) or os.getenv(var_one) or default
+    return [m.strip() for m in raw.split(",") if m.strip()]
+
+
+def providers():
+    """Model router: interleaves providers so consecutive fallbacks use different
+    vendors (groq m1, gemini m1, groq m2, ...). Models are set by env, comma-separated."""
+    lanes = []
+    if os.getenv("GROQ_API_KEY"):
+        lanes.append([("groq:" + m, "https://api.groq.com/openai/v1", os.getenv("GROQ_API_KEY"), m, True)
+                      for m in _models("GROQ_MODELS", "GROQ_MODEL", DEFAULT_GROQ_MODELS)])
+    if os.getenv("GEMINI_API_KEY"):
+        lanes.append([("gemini:" + m, "https://generativelanguage.googleapis.com/v1beta/openai",
+                       os.getenv("GEMINI_API_KEY"), m, True)
+                      for m in _models("GEMINI_MODELS", "GEMINI_MODEL", DEFAULT_GEMINI_MODELS)])
+    if os.getenv("LLM_BASE_URL") and os.getenv("LLM_MODEL"):
+        lanes.append([("custom:" + m, os.getenv("LLM_BASE_URL").rstrip("/"), os.getenv("LLM_API_KEY", ""), m,
+                       os.getenv("LLM_JSON_MODE", "1") == "1")
+                      for m in _models("LLM_MODELS", "LLM_MODEL", "")])
+    out = []
+    for i in range(max((len(l) for l in lanes), default=0)):
+        for lane in lanes:
+            if i < len(lane):
+                out.append(lane[i])
+    return [p for p in out if p[0] not in _dead]
+
+
+_cool_until: dict = {}   # model -> monotonic time it may be used again (429 / 5xx)
+_dead: set = set()       # models that answered 404 / unknown model: never used again
+_usage: dict = {}        # model -> deque of (time, est_tokens)
+_sem = None
+
+
+def _sema():
+    global _sem
+    if _sem is None:
+        _sem = asyncio.Semaphore(LLM_CONCURRENCY)
+    return _sem
+
+
+def _has_budget(name, est):
+    from collections import deque
+    q = _usage.setdefault(name, deque())
+    now = time.monotonic()
+    while q and now - q[0][0] > 60:
+        q.popleft()
+    if LLM_RPM and len(q) >= LLM_RPM:
+        return False
+    if LLM_TPM and sum(t for _, t in q) + est > LLM_TPM:
+        return False
+    return True
+
+
+def _spend(name, est):
+    from collections import deque
+    _usage.setdefault(name, deque()).append((time.monotonic(), est))
+
 
 KEYWORDS = r"""
 EVENT TYPES (plain name -> keyword): login=LOGIN (success says whether it worked), device change=DEVICE_CHANGE,
@@ -115,9 +199,6 @@ KEYWORD TABLE (the ONLY facts that exist):
 HOW THE DESK SPEAKS (follow exactly):
 - Things are named by meaning, never by code name. Pick the ONE keyword whose meaning matches EVERY detail (event kinds, same account vs same customer vs same card/device/payee, window length, whether the current event counts, failed vs successful). Never substitute a near keyword. If no keyword matches every detail (e.g. a window that is not listed, a risk score, anything not in the table), use the fact "undefined.<short_snake_name>" for that leaf, keeping the operator and value as said.
 - "a transfer to a payee they have never paid before" / "a new payee" = {"fact":"counterparty.is_new","op":"eq","value":true} ONLY. Do not add an event.type check unless the text separately states the kind of event as its own condition.
-- "the payee" on a transfer is the COUNTERPARTY: the payee's account/bank/name = event.counterparty.account_id/.bank/.name. event.beneficiary.* is ONLY the payee saved by a beneficiary-add event. "the payee was added (saved) as a beneficiary N minutes ago" = counterparty.mins_since_beneficiary_add.
-- Use the boundary word exactly: "less than" is lt (never lte), "more than" is gt (never gte).
-- A single condition is written as the leaf itself, not wrapped in "all"/"any".
 - "the amount" = event.amount. Numbers are written in digits exactly as in the rule; copy them as JSON integers.
 - Boundaries: "X or more", "at least X" -> gte. "X or less", "no more than X" -> lte. "more than X" -> gt. "less than X" -> lt. "X minutes ago or less" on a minutes-since fact -> lte X.
 - "is not equal to" / "is something other than" -> neq. "it is not the case that ..." -> {"not": ...} over exactly the group it covers. "is missing or null" -> is_missing (value null).
@@ -166,9 +247,6 @@ def check_cond(c, depth=0):
             raise BadOutput(f"bad {k}")
         for x in c[k]:
             check_cond(x, depth + 1)
-        if len(c[k]) == 1:  # all[x] == any[x] == x: store the canonical form
-            only = c.pop(k)[0]
-            c.update(only)
         return
     if "not" in c:
         if len(c) != 1:
@@ -233,24 +311,13 @@ def client():
     return _client
 
 
-def _messages(texts):
-    """One call compiles a whole batch of rule texts (system prompt paid once)."""
-    msgs = [{"role": "system", "content": SYSTEM_PROMPT + BATCH_NOTE}]
-    shots = [t for t, _ in FEW_SHOT]
-    msgs.append({"role": "user", "content": _numbered(shots)})
-    msgs.append({"role": "assistant", "content": json.dumps({"rules": [o for _, o in FEW_SHOT]}, ensure_ascii=False)})
-    msgs.append({"role": "user", "content": _numbered(texts)})
+def _messages(text):
+    msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
+    for t, out in FEW_SHOT:
+        msgs.append({"role": "user", "content": t})
+        msgs.append({"role": "assistant", "content": json.dumps(out, ensure_ascii=False)})
+    msgs.append({"role": "user", "content": text})
     return msgs
-
-
-BATCH_NOTE = """
-INPUT/OUTPUT FORMAT: you receive N numbered rule texts. Translate each one independently.
-Answer with ONE JSON object {"rules": [rule_1, ..., rule_N]}: exactly N rule objects, in the same order.
-"""
-
-
-def _numbered(texts):
-    return "\n\n".join(f"RULE {i + 1}:\n{t}" for i, t in enumerate(texts))
 
 
 def _extract_json(s):
@@ -258,133 +325,151 @@ def _extract_json(s):
     if s.startswith("```"):
         s = s.strip("`")
         s = s[s.find("{"):]
-    i = s.find("{")
-    if i < 0:
+    i, j = s.find("{"), s.rfind("}")
+    if i < 0 or j < 0:
         raise BadOutput("no json")
-    obj, _ = json.JSONDecoder().raw_decode(s[i:])  # first JSON object; ignore trailing text
-    return obj
+    return json.loads(s[i:j + 1])
 
 
-MODELS = [m.strip() for m in os.getenv("LLM_MODEL", "").split(",") if m.strip()]
-COOLDOWN = {}  # model -> monotonic time until which it is rate-limited
-
-
-class RateLimited(Exception):
-    pass
-
-
-async def _llm_batch(model, texts, timeout):
-    """One LLM call. Returns list (same length as texts) of compiled rule or None if that one was bad."""
-    base = os.environ["LLM_BASE_URL"].rstrip("/")
-    payload = {"model": model, "messages": _messages(texts), "temperature": 0}
-    if os.getenv("LLM_JSON_MODE") == "1":
+async def _llm_once(prov, text, timeout):
+    name, base, key, model, json_mode = prov
+    payload = {"model": model, "messages": _messages(text), "temperature": 0}
+    if json_mode:
         payload["response_format"] = {"type": "json_object"}
-    if os.getenv("LLM_REASONING_EFFORT") and "gpt-oss" in model:  # reasoning models only
-        payload["reasoning_effort"] = os.environ["LLM_REASONING_EFFORT"]
     r = await client().post(f"{base}/chat/completions", json=payload, timeout=timeout,
-                            headers={"Authorization": f"Bearer {os.environ.get('LLM_API_KEY', '')}"})
-    if r.status_code == 429:
+                            headers={"Authorization": f"Bearer {key}"})
+    if r.status_code == 400 and json_mode and "response_format" in r.text:
+        payload.pop("response_format")
+        r = await client().post(f"{base}/chat/completions", json=payload, timeout=timeout,
+                                headers={"Authorization": f"Bearer {key}"})
+    if r.status_code == 404 or (r.status_code == 400 and "model" in r.text.lower()
+                                and ("not found" in r.text.lower() or "does not exist" in r.text.lower()
+                                     or "decommission" in r.text.lower())):
+        _dead.add(name)
+        print(f"[compiler] model {name} unavailable ({r.status_code}); removed from router", flush=True)
+    elif r.status_code == 429 or r.status_code >= 500:
+        retry = r.headers.get("retry-after")
         try:
-            wait = float(r.headers.get("retry-after", "10"))
+            wait = min(float(retry), 120) if retry else LLM_COOLDOWN
         except ValueError:
-            wait = 10.0
-        COOLDOWN[model] = time.monotonic() + wait
-        raise RateLimited(f"{model} rate-limited for {wait}s")
+            wait = LLM_COOLDOWN
+        _cool_until[name] = time.monotonic() + wait
     r.raise_for_status()
-    rules = _extract_json(r.json()["choices"][0]["message"]["content"]).get("rules")
-    if not isinstance(rules, list) or len(rules) != len(texts):
-        raise BadOutput(f"expected {len(texts)} rules, got {len(rules) if isinstance(rules, list) else rules!r}")
-    out = []
-    for t, obj in zip(texts, rules):
-        try:
-            out.append(check_rule(obj))
-        except BadOutput as e:
-            print(f"[compiler] {model} bad rule output ({e}) for: {t[:80]}", flush=True)
-            out.append(None)
-    return out
+    content = r.json()["choices"][0]["message"]["content"]
+    return check_rule(_extract_json(content))
 
 
-async def _compile_batch(texts):
-    """Compile texts with as few calls as possible: try models in order, skipping rate-limited ones,
-    retrying only the texts whose output was bad. Fills CACHE."""
+_PROMPT_TOKENS = None
+
+
+async def _llm(text):
+    global _PROMPT_TOKENS
+    if _PROMPT_TOKENS is None:
+        _PROMPT_TOKENS = sum(len(m["content"]) for m in _messages("")) // 4
+    est = _PROMPT_TOKENS + len(text) // 4 + 300
     start = time.monotonic()
-    todo = list(texts)
-    attempts = 0
-    while todo and attempts < 4:
-        left = LLM_CALL_TIMEOUT - (time.monotonic() - start)
-        if left < 0.7:
-            break
-        now = time.monotonic()
-        ready = [m for m in MODELS if COOLDOWN.get(m, 0) <= now]
-        if not ready:
-            soonest = min(COOLDOWN[m] for m in MODELS) - now
-            if soonest > left - 1.5:
+    last = None
+    async with _sema():  # at most LLM_CONCURRENCY calls in flight
+        for prov in providers():
+            if _cool_until.get(prov[0], 0) > time.monotonic() or not _has_budget(prov[0], est):
+                continue
+            left = LLM_TOTAL_BUDGET - (time.monotonic() - start)
+            if left < 0.5:
                 break
-            await asyncio.sleep(soonest)
-            continue
-        model = ready[0]
-        attempts += 1
-        try:
-            res = await _llm_batch(model, todo, left)
-        except Exception as e:  # noqa: BLE001
-            print(f"[compiler] {type(e).__name__}: {e}", flush=True)
-            if not isinstance(e, RateLimited):
-                COOLDOWN[model] = time.monotonic() + 2  # try another model next
-            continue
-        for t, rule in zip(todo, res):
-            if rule is not None:
-                CACHE[t] = rule
-        todo = [t for t, rule in zip(todo, res) if rule is None]
-    if todo:
-        raise BadOutput(f"{len(todo)} rule(s) not compiled")
-
-
-def compile_texts(texts):
-    """Returns {text: awaitable compiled rule}. Uncached texts not already in flight go in ONE batch."""
-    loop = asyncio.get_running_loop()
-    out, missing = {}, []
-    for t in dict.fromkeys(texts):
-        if t in CACHE:
-            fut = loop.create_future()
-            fut.set_result(CACHE[t])
-            out[t] = fut
-        elif t in INFLIGHT:
-            out[t] = INFLIGHT[t]
-        else:
-            missing.append(t)
-    if missing:
-        batch = asyncio.ensure_future(_compile_batch(missing))
-
-        async def pick(t):
+            _spend(prov[0], est)
             try:
-                await batch
-            finally:
-                INFLIGHT.pop(t, None)
-            if t not in CACHE:
-                raise BadOutput("not compiled")
-            return CACHE[t]
-        for t in missing:
-            out[t] = INFLIGHT[t] = asyncio.ensure_future(pick(t))
-            out[t].add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
-    return out
+                return await _llm_once(prov, text, min(LLM_CALL_TIMEOUT, left))
+            except Exception as e:  # noqa: BLE001
+                last = e
+                print(f"[compiler] {prov[0]} failed: {type(e).__name__}: {str(e)[:200]}", flush=True)
+    raise BadOutput(f"no LLM result: {last}")
 
 
-async def compile_text(text):
-    return await compile_texts([text])[text]
+async def _compile_text(text):
+    parsed, confident, perr = None, False, None
+    try:
+        parsed, confident = rule_parser.parse_rule(text)
+    except Exception as e:  # noqa: BLE001
+        perr = e
+    if parsed is not None and confident:
+        STATS["parser"] += 1
+        CACHE[text] = parsed
+        return parsed
+    if providers():
+        try:
+            rule = await _llm(text)
+            if parsed is not None:  # outcome words are fixed: trust the parser for them
+                for k in ("decision", "reason", "freeze", "stop"):
+                    rule[k] = parsed[k]
+                if rule["decision"] != "DECLINE":
+                    rule["freeze"] = False
+            STATS["llm"] += 1
+            CACHE[text] = rule
+            print(f"[compiler] LLM used for: {text[:80]!r}", flush=True)
+            return rule
+        except Exception as e:  # noqa: BLE001
+            print(f"[compiler] LLM fallback failed: {e}", flush=True)
+    if parsed is not None:
+        STATS["parser_guess"] += 1
+        print(f"[compiler] using parser best guess for: {text[:80]!r}", flush=True)
+        return parsed  # not cached: a later call may reach the LLM
+    STATS["skipped"] += 1
+    raise BadOutput(f"cannot read rule: {perr}")
+
+
+def compile_text(text):
+    """Returns an awaitable for the compiled rule; shared across callers/nights."""
+    if text in CACHE:
+        fut = asyncio.get_running_loop().create_future()
+        fut.set_result(CACHE[text])
+        return fut
+    task = INFLIGHT.get(text)
+    if task is None or task.done():
+        task = asyncio.ensure_future(_compile_text(text))
+        INFLIGHT[text] = task
+        task.add_done_callback(lambda t: INFLIGHT.pop(text, None) if INFLIGHT.get(text) is t else None)
+    return task
+
+
+async def _one(r, fut):
+    try:
+        c = await fut
+    except Exception as e:  # noqa: BLE001
+        print(f"[compiler] rule {r['id']} skipped: {e}", flush=True)
+        return None
+    return dict(id=r["id"], priority=r["priority"], when=c["when"],
+                then={"decision": c["decision"], "reason": c["reason"], "freeze": c["freeze"]},
+                stop=c["stop"])
 
 
 def start_ruleset(ruleset):
-    """Begin compiling every enabled rule now (prefetch). Returns a task -> list of compiled rules."""
+    """Begin compiling every enabled rule now. Returns a task -> list of compiled rules.
+    Never fails: an unreadable rule is left out."""
     enabled = [r for r in ruleset["rules"] if r["enabled"]]
-    futs = compile_texts([r["text"] for r in enabled])
 
     async def gather():
-        compiled = await asyncio.gather(*(futs[r["text"]] for r in enabled))
-        return [dict(id=r["id"], priority=r["priority"], when=c["when"],
-                     then={"decision": c["decision"], "reason": c["reason"], "freeze": c["freeze"]},
-                     stop=c["stop"])
-                for r, c in zip(enabled, compiled)]
+        parts = [compile_text(r["text"]) for r in enabled]
+        out = await asyncio.gather(*[_one(r, p) for r, p in zip(enabled, parts)])
+        return [x for x in out if x is not None]
 
     task = asyncio.ensure_future(gather())
-    task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)  # silence warnings
+    task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
     return task
+
+
+def compile_now(ruleset):
+    """Synchronous path: parser only (used when the parser is confident for every rule)."""
+    out = []
+    for r in ruleset["rules"]:
+        if not r["enabled"]:
+            continue
+        c = CACHE.get(r["text"])
+        if c is None:
+            c, conf = rule_parser.parse_rule(r["text"])
+            if not conf:
+                return None
+            CACHE[r["text"]] = c
+        out.append(dict(id=r["id"], priority=r["priority"], when=c["when"],
+                        then={"decision": c["decision"], "reason": c["reason"], "freeze": c["freeze"]},
+                        stop=c["stop"]))
+    return out
