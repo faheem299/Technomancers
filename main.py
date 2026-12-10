@@ -138,7 +138,26 @@ async def health():
     return {"status": "ok"}
 
 
-@app.post("/decide")
+_DECIDE_EXAMPLE = {
+    "session_id": "S-001", "seq": 1, "type": "SESSION_START",
+    "ts": "2026-12-10T22:00:00+06:00", "received_at": "2026-12-10T22:00:00+06:00",
+    "config": {
+        "night_start": "2026-12-10T22:00:00+06:00", "night_end": "2026-12-11T04:00:00+06:00",
+        "hold_capacity_per_hour": 5, "gap_timeout_ms": 1500,
+        "accounts": [{"account_id": "A-001", "customer_id": "C-001", "balance": 100000}],
+        "rules": {"version": "R-1", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": []}
+    }
+}
+
+@app.post("/decide", openapi_extra={
+    "requestBody": {
+        "required": True,
+        "content": {"application/json": {
+            "schema": {"type": "object", "description": "Any valid Night Watch event payload"},
+            "example": _DECIDE_EXAMPLE
+        }}
+    }
+})
 async def decide(request: Request):
     raw = await request.body()
     ev, err = parse_and_validate(raw)
