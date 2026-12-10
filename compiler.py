@@ -658,6 +658,8 @@ async def compile_ruleset(raw_ruleset: dict) -> dict:
 
     enabled_raw = [r for r in raw_rules if r.get("enabled", True)]
 
+
+
     # Deduplicate by exact text and wait on any already in-flight compilation
     wait_futs: List[Tuple[dict, asyncio.Future]] = []
     to_compile: List[dict] = []
@@ -677,6 +679,17 @@ async def compile_ruleset(raw_ruleset: dict) -> dict:
             _INFLIGHT_TEXTS[text] = fut
             seen_new_texts[text] = fut
             to_compile.append(r)
+
+    _OUTCOME_WORD_RE = re.compile(r"\b(?:approv(?:e|es|ed|ing)|hold(?:s|ing)?|held|declin(?:e|es|ed|ing))\b", re.IGNORECASE)
+    for r in to_compile:
+        if not _OUTCOME_WORD_RE.search(_sanitize_rule_text(r.get("text", ""))):
+            err = CompilationError(f"Rule {r.get('id')} has no valid Night Watch outcome")
+            for rr in to_compile:
+                fut = _INFLIGHT_TEXTS.pop(rr["text"], None)
+                if fut is not None and not fut.done():
+                    fut.set_exception(err)
+                    fut.exception()
+            raise err
 
     if to_compile:
         try:
