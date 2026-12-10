@@ -18,7 +18,7 @@ DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
 REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM", "CARD_TESTING",
            "DORMANT_REACTIVATION", "NONE"}
 
-LLM_CALL_TIMEOUT = float(os.getenv("LLM_CALL_TIMEOUT", "4.0"))
+LLM_CALL_TIMEOUT = float(os.getenv("LLM_CALL_TIMEOUT", "3.5"))
 
 CACHE: dict = {}        # text -> compiled rule (without id/priority)
 INFLIGHT: dict = {}     # text -> asyncio.Task
@@ -218,7 +218,7 @@ def check_rule(obj):
 
 
 _client = None
-_llm_sem = None  # max concurrent LLM calls; lazy-init avoids event-loop-at-import issues
+_llm_sem = None  # max concurrent LLM calls; Semaphore(3) prevents 429s on large batches
 
 
 def client():
@@ -231,7 +231,7 @@ def client():
 def llm_sem():
     global _llm_sem
     if _llm_sem is None:
-        _llm_sem = asyncio.Semaphore(2)
+        _llm_sem = asyncio.Semaphore(3)
     return _llm_sem
 
 
