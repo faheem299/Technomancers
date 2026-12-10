@@ -239,11 +239,7 @@ def validate_envelope_and_fields(
     etype = event["type"]
     sid = event["session_id"]
 
-    # 2. Session existence check
-    if etype != "SESSION_START" and sid not in known_sessions:
-        return (400, "UNKNOWN_SESSION")
-
-    # 3. Type-specific validation
+    # 2. Type-specific validation
     if etype == "SESSION_START":
         if "config" not in event or event["config"] is None:
             return (400, "MISSING_FIELD")
