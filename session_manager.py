@@ -26,7 +26,8 @@ ACK_BODY = {
 
 
 def canonical_payload(event: dict) -> str:
-    return json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    filtered = {k: v for k, v in event.items() if k != "received_at"}
+    return json.dumps(filtered, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def _format_explanation(

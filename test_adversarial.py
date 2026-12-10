@@ -108,7 +108,7 @@ class TestAdversarialEdgeCases(unittest.IsolatedAsyncioTestCase):
         body = r2.json()
         self.assertEqual(body["decision"], "DECLINE")
         self.assertEqual(body["matched_rules"], ["R3", "R4"])
-        self.assertEqual(body["reason_codes"], ["SOCIAL_ENGINEERING_SCAM", "DORMANT_REACTIVATION"])
+        self.assertEqual(body["reason_codes"], ["DORMANT_REACTIVATION"])
         self.assertEqual(body["actions"], [{"type": "FREEZE", "account_id": "A-1"}])
         self.assertEqual(body["facts"]["counterparty.is_new"], True)
         self.assertEqual(body["facts"]["txn.amount_pct_of_monthly_avg"], 500000)

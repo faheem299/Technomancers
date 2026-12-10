@@ -413,6 +413,10 @@ def validate_envelope_and_fields(
         if cp["first_seen"] is not None and parse_date(cp["first_seen"]) is None:
             return (400, "INVALID_FIELD")
 
+    # Session existence check (after field validation so INVALID_FIELD/MISSING_FIELD win)
+    if etype != "SESSION_START" and sid not in known_sessions:
+        return (400, "UNKNOWN_SESSION")
+
     # Account membership check for money events
     if session_accounts is not None:
         if event["account_id"] not in session_accounts:
